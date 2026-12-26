@@ -368,6 +368,8 @@ export abstract class AbstractAgent {
         resolveActiveRunCompletion = resolve;
       });
 
+      let finalization: Promise<void> | undefined;
+
       const pipeline = pipe(
         () => {
           // Build middleware chain using reduceRight so middlewares can intercept runs.
@@ -420,15 +422,26 @@ export abstract class AbstractAgent {
             threadId: this.threadId,
           });
           this.isRunning = false;
-          void this.onFinalize(input, subscribers);
-          resolveActiveRunCompletion?.();
+          // rxjs `finalize` cannot await, so the finalizer's promise is kept:
+          // the run (and a pending detachActiveRun) settles only after every
+          // onRunFinalized subscriber has returned and its mutation is applied.
+          finalization = this.onFinalize(input, subscribers);
+          const settleCompletion = resolveActiveRunCompletion;
           resolveActiveRunCompletion = undefined;
+          void finalization.then(settleCompletion, settleCompletion);
           this.activeRunCompletionPromise = undefined;
           this.activeRunDetach$ = undefined;
         }),
       );
 
-      await lastValueFrom(pipeline(of(null)));
+      try {
+        await lastValueFrom(pipeline(of(null)));
+      } catch (error) {
+        // The run's own failure wins; a finalizer failure must not mask it.
+        await finalization?.catch(() => undefined);
+        throw error;
+      }
+      await finalization;
       const newMessages = structuredClone_(this.messages).filter(
         (message: Message) => !currentMessageIds.has(message.id),
       );
@@ -477,6 +490,8 @@ export abstract class AbstractAgent {
         resolveActiveRunCompletion = resolve;
       });
 
+      let finalization: Promise<void> | undefined;
+
       const pipeline = pipe(
         () => defer(() => this.connect(input)),
         // The connect flow has no middleware chain, so the always-on inbound
@@ -500,9 +515,13 @@ export abstract class AbstractAgent {
         }),
         finalize(() => {
           this.isRunning = false;
-          void this.onFinalize(input, subscribers);
-          resolveActiveRunCompletion?.();
+          // rxjs `finalize` cannot await, so the finalizer's promise is kept:
+          // the run (and a pending detachActiveRun) settles only after every
+          // onRunFinalized subscriber has returned and its mutation is applied.
+          finalization = this.onFinalize(input, subscribers);
+          const settleCompletion = resolveActiveRunCompletion;
           resolveActiveRunCompletion = undefined;
+          void finalization.then(settleCompletion, settleCompletion);
           this.activeRunCompletionPromise = undefined;
           this.activeRunDetach$ = undefined;
         }),
@@ -510,7 +529,13 @@ export abstract class AbstractAgent {
 
       // defaultValue prevents EmptyError when catchError returns EMPTY
       // (e.g. ConnectNotImplementedError path)
-      await lastValueFrom(pipeline(of(null)), { defaultValue: undefined });
+      try {
+        await lastValueFrom(pipeline(of(null)), { defaultValue: undefined });
+      } catch (error) {
+        await finalization?.catch(() => undefined);
+        throw error;
+      }
+      await finalization;
       const newMessages = structuredClone_(this.messages).filter(
         (message: Message) => !currentMessageIds.has(message.id),
       );
